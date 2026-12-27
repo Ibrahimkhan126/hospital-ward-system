@@ -1,13 +1,14 @@
 """
 Hospital Ward & Patient Management System
-Streamlit + Supabase
+Uses direct PostgreSQL connection (IPv4 pooler) for Streamlit Cloud compatibility
 """
 import streamlit as st
 import pandas as pd
 from datetime import date, datetime
 import io
 import re
-from supabase import create_client, Client
+import psycopg2
+from psycopg2.extras import RealDictCursor
 
 # ==========================================
 # 1. SECURE LOGIN GATE (3 roles)
@@ -34,54 +35,69 @@ if st.session_state.role is None:
     st.stop()
 
 # ==========================================
-# 2. SUPABASE CONNECTION
+# 2. POSTGRES CONNECTION (IPv4 Pooler)
 # ==========================================
-url: str = st.secrets["SUPABASE_URL"]
-key: str = st.secrets["SUPABASE_KEY"]
-supabase: Client = create_client(url, key)
+def get_conn():
+    return psycopg2.connect(st.secrets["DATABASE_URL"])
+
+def query_df(sql, params=None):
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, params or ())
+            rows = cur.fetchall()
+            return pd.DataFrame(rows) if rows else pd.DataFrame()
+    finally:
+        conn.close()
+
+def execute_sql(sql, params=None):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, params or ())
+        conn.commit()
+    finally:
+        conn.close()
 
 # ==========================================
 # 3. HELPERS
 # ==========================================
 def load_wards():
-    r = supabase.table("wards").select("*").order("id").execute()
-    return pd.DataFrame(r.data) if r.data else pd.DataFrame()
+    return query_df("SELECT * FROM wards ORDER BY id")
 
 def load_beds(ward_id=None):
-    q = supabase.table("beds").select("*")
     if ward_id:
-        q = q.eq("ward_id", ward_id)
-    r = q.order("id").execute()
-    return pd.DataFrame(r.data) if r.data else pd.DataFrame()
+        return query_df("SELECT * FROM beds WHERE ward_id = %s ORDER BY id", (ward_id,))
+    return query_df("SELECT * FROM beds ORDER BY id")
 
 def load_items():
-    r = supabase.table("item_types").select("*").order("id").execute()
-    return pd.DataFrame(r.data) if r.data else pd.DataFrame()
+    return query_df("SELECT * FROM item_types ORDER BY id")
 
 def load_patients(status=None):
-    q = supabase.table("patients").select("*")
     if status:
-        q = q.eq("status", status)
-    r = q.order("id", desc=True).execute()
-    return pd.DataFrame(r.data) if r.data else pd.DataFrame()
+        return query_df("SELECT * FROM patients WHERE status = %s ORDER BY id DESC", (status,))
+    return query_df("SELECT * FROM patients ORDER BY id DESC")
 
 def load_issues(patient_id):
-    r = supabase.table("item_issues").select("*").eq("patient_id", patient_id).execute()
-    return pd.DataFrame(r.data) if r.data else pd.DataFrame()
+    return query_df("SELECT * FROM item_issues WHERE patient_id = %s", (patient_id,))
 
 def load_tokens(patient_id=None, week_start=None):
-    q = supabase.table("haircut_tokens").select("*")
+    sql = "SELECT * FROM haircut_tokens"
+    params = []
+    conditions = []
     if patient_id:
-        q = q.eq("patient_id", patient_id)
+        conditions.append("patient_id = %s")
+        params.append(patient_id)
     if week_start:
-        q = q.gte("issued_date", str(week_start))
-    r = q.order("id", desc=True).execute()
-    return pd.DataFrame(r.data) if r.data else pd.DataFrame()
+        conditions.append("issued_date >= %s")
+        params.append(str(week_start))
+    if conditions:
+        sql += " WHERE " + " AND ".join(conditions)
+    sql += " ORDER BY id DESC"
+    return query_df(sql, tuple(params) if params else None)
 
 def load_bills():
-    r = supabase.table("barber_bills").select("*").order("id", desc=True).execute()
-    return pd.DataFrame(r.data) if r.data else pd.DataFrame()
-
+    return query_df("SELECT * FROM barber_bills ORDER BY id DESC")
 # ==========================================
 # 4. HEADER + SIDEBAR
 # ==========================================
