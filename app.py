@@ -1,12 +1,11 @@
 """
 Hospital Ward & Patient Management System
-Uses direct PostgreSQL connection (IPv4 pooler) for Streamlit Cloud compatibility
+Streamlit + PostgreSQL (Supabase Pooler - IPv4 compatible)
 """
 import streamlit as st
 import pandas as pd
 from datetime import date, datetime
 import io
-import re
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
@@ -79,7 +78,7 @@ def load_patients(status=None):
     return query_df("SELECT * FROM patients ORDER BY id DESC")
 
 def load_issues(patient_id):
-    return query_df("SELECT * FROM item_issues WHERE patient_id = %s", (patient_id,))
+    return query_df("SELECT * FROM item_issues WHERE patient_id = %s ORDER BY id", (patient_id,))
 
 def load_tokens(patient_id=None, week_start=None):
     sql = "SELECT * FROM haircut_tokens"
@@ -98,6 +97,7 @@ def load_tokens(patient_id=None, week_start=None):
 
 def load_bills():
     return query_df("SELECT * FROM barber_bills ORDER BY id DESC")
+
 # ==========================================
 # 4. HEADER + SIDEBAR
 # ==========================================
@@ -111,7 +111,7 @@ if role == "admin":
     menu = st.sidebar.radio("Menu:", ["📊 Dashboard", "👥 Patients", "🛏️ Wards & Beds", "📦 Item Types", "➕ Admit Patient", "📋 Item Issues", "✂️ Haircut Tokens", "💰 Barber Bills"])
 elif role == "doctor":
     menu = st.sidebar.radio("Menu:", ["📊 Dashboard", "➕ Admit Patient", "👥 View Patients"])
-else:  # ward_master
+else:
     menu = st.sidebar.radio("Menu:", ["📊 Dashboard", "➕ Admit Patient", "👥 View Patients", "📦 Issue Items", "🔄 Discharge & Return", "✂️ Haircut Tokens", "💰 Barber Bills", "📋 Item Types", "🛏️ Wards & Beds"])
 
 if st.sidebar.button("Log Out"):
@@ -131,7 +131,6 @@ if menu == "📊 Dashboard":
     wards_df = load_wards()
     beds_df = load_beds()
     patients_df = load_patients(status="admitted")
-    items_df = load_items()
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Total Wards", len(wards_df))
@@ -157,15 +156,12 @@ elif menu == "➕ Admit Patient":
     st.subheader("Admit New Patient")
     wards_df = load_wards()
     if wards_df.empty:
-        st.warning("No wards configured. Please create wards first.")
+        st.warning("No wards configured.")
     else:
-        # Refresh-free form
-        ward_options = {f"{r['ward_name']} (Free: {len(beds_df)} beds)": r["id"] for _, r in wards_df.iterrows() if True}
-        # Fetch beds later per selected ward
-        ward_label = st.selectbox("Select Ward", list(wards_df["ward_name"]))
+        ward_label = st.selectbox("Select Ward", wards_df["ward_name"].tolist())
         ward_id = int(wards_df[wards_df["ward_name"] == ward_label]["id"].iloc[0])
         beds = load_beds(ward_id)
-        free_beds = beds[beds["status"] == "free"]
+        free_beds = beds[beds["status"] == "free"] if not beds.empty else pd.DataFrame()
 
         if free_beds.empty:
             st.error("No free beds in this ward.")
@@ -192,21 +188,11 @@ elif menu == "➕ Admit Patient":
                         st.error("Patient Name is required.")
                     else:
                         try:
-                            supabase.table("patients").insert({
-                                "name": name.strip(),
-                                "father_name": father.strip(),
-                                "cnic": cnic.strip() or None,
-                                "phone": phone.strip(),
-                                "address": address.strip(),
-                                "age": int(age),
-                                "gender": gender,
-                                "diagnosis": diagnosis.strip(),
-                                "admitted_by": admitted_by.strip(),
-                                "ward_id": ward_id,
-                                "bed_id": bed_id,
-                                "status": "admitted",
-                            }).execute()
-                            supabase.table("beds").update({"status": "occupied"}).eq("id", bed_id).execute()
+                            execute_sql("""
+                                INSERT INTO patients (name, father_name, cnic, phone, address, age, gender, diagnosis, admitted_by, ward_id, bed_id, status)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'admitted')
+                            """, (name.strip(), father.strip(), cnic.strip() or None, phone.strip(), address.strip(), int(age), gender, diagnosis.strip(), admitted_by.strip(), ward_id, bed_id))
+                            execute_sql("UPDATE beds SET status = 'occupied' WHERE id = %s", (bed_id,))
                             st.success(f"✅ {name} admitted to {ward_label} — Bed {bed_label}")
                             st.balloons()
                             st.rerun()
@@ -214,7 +200,7 @@ elif menu == "➕ Admit Patient":
                             st.error(f"Error: {e}")
 
 # ---------- VIEW PATIENTS ----------
-elif menu == "👥 Patients" or menu == "👥 View Patients":
+elif menu in ("👥 Patients", "👥 View Patients"):
     st.subheader("Admitted Patients")
     patients = load_patients(status="admitted")
     if patients.empty:
@@ -222,13 +208,11 @@ elif menu == "👥 Patients" or menu == "👥 View Patients":
     else:
         wards_df = load_wards()
         beds_df = load_beds()
-        # Enrich names
         patients["ward"] = patients["ward_id"].apply(lambda x: wards_df[wards_df["id"] == x]["ward_name"].iloc[0] if not wards_df[wards_df["id"] == x].empty else "")
         patients["bed"] = patients["bed_id"].apply(lambda x: beds_df[beds_df["id"] == x]["bed_number"].iloc[0] if not beds_df[beds_df["id"] == x].empty else "")
         display_cols = ["id", "name", "father_name", "age", "gender", "ward", "bed", "admission_date", "diagnosis", "admitted_by"]
         st.dataframe(patients[display_cols], use_container_width=True, hide_index=True)
 
-        # Quick action: view issues for a selected patient
         st.markdown("---")
         st.markdown("### View Items Issued to a Patient")
         pat_options = patients.apply(lambda r: f"#{r['id']} — {r['name']} ({r['ward']} / {r['bed']})", axis=1).tolist()
@@ -266,15 +250,10 @@ elif menu == "📦 Issue Items":
 
             if st.form_submit_button("✅ Issue Item"):
                 try:
-                    supabase.table("item_issues").insert({
-                        "patient_id": pid,
-                        "item_type_id": item_id,
-                        "quantity_issued": int(qty),
-                        "quantity_returned": 0,
-                        "issued_by": issued_by.strip(),
-                        "remarks": remarks.strip(),
-                        "status": "issued",
-                    }).execute()
+                    execute_sql("""
+                        INSERT INTO item_issues (patient_id, item_type_id, quantity_issued, quantity_returned, issued_by, remarks, status)
+                        VALUES (%s, %s, %s, 0, %s, %s, 'issued')
+                    """, (pid, item_id, int(qty), issued_by.strip(), remarks.strip()))
                     st.success(f"✅ {qty} × {item_name} issued.")
                     st.rerun()
                 except Exception as e:
@@ -293,16 +272,15 @@ elif menu == "🔄 Discharge & Return":
         patient_row = patients[patients["id"] == pid].iloc[0]
 
         issues = load_issues(pid)
+        total_recoverable = 0
         if issues.empty:
             st.info("No items issued to this patient.")
-            total_recoverable = 0
         else:
             items_df = load_items()
             issues["item_name"] = issues["item_type_id"].apply(lambda x: items_df[items_df["id"] == x]["item_name"].iloc[0] if not items_df[items_df["id"] == x].empty else "")
             issues["rate"] = issues["item_type_id"].apply(lambda x: items_df[items_df["id"] == x]["rate"].iloc[0] if not items_df[items_df["id"] == x].empty else 0)
 
             st.markdown("### Items Issued")
-            total_recoverable = 0
             for idx, row in issues.iterrows():
                 st.write(f"**{row['item_name']}** — Issued: {row['quantity_issued']}, Rate: {row['rate']} PKR")
                 returned = st.number_input(f"Returned qty for {row['item_name']}", min_value=0, max_value=int(row["quantity_issued"]), value=int(row["quantity_returned"]), key=f"ret_{row['id']}")
@@ -318,26 +296,18 @@ elif menu == "🔄 Discharge & Return":
         confirm = st.checkbox("I confirm discharge of this patient.")
         if st.button("🚪 Discharge Patient", disabled=not confirm):
             try:
-                # Update item issues
                 for idx, row in issues.iterrows():
                     returned_val = st.session_state.get(f"ret_{row['id']}", row["quantity_returned"])
                     lost = int(row["quantity_issued"]) - int(returned_val)
-                    new_status = "returned" if lost == 0 else ("lost" if returned_val == 0 else "returned")
-                    supabase.table("item_issues").update({
-                        "quantity_returned": int(returned_val),
-                        "return_date": str(date.today()),
-                        "status": new_status,
-                    }).eq("id", int(row["id"])).execute()
+                    new_status = "returned" if lost == 0 else "lost"
+                    execute_sql("""
+                        UPDATE item_issues SET quantity_returned = %s, return_date = %s, status = %s WHERE id = %s
+                    """, (int(returned_val), str(date.today()), new_status, int(row["id"])))
 
-                # Discharge patient
-                supabase.table("patients").update({
-                    "status": "discharged",
-                    "discharge_date": str(date.today()),
-                    "discharge_remarks": remarks.strip(),
-                }).eq("id", pid).execute()
-
-                # Free bed
-                supabase.table("beds").update({"status": "free"}).eq("id", int(patient_row["bed_id"])).execute()
+                execute_sql("""
+                    UPDATE patients SET status = 'discharged', discharge_date = %s, discharge_remarks = %s WHERE id = %s
+                """, (str(date.today()), remarks.strip(), pid))
+                execute_sql("UPDATE beds SET status = 'free' WHERE id = %s", (int(patient_row["bed_id"]),))
                 st.success("✅ Patient discharged. Bed freed.")
                 st.balloons()
                 st.rerun()
@@ -359,18 +329,13 @@ elif menu == "✂️ Haircut Tokens":
             rate = st.number_input("Rate per token (PKR)", min_value=0, value=70)
             if st.form_submit_button("✂️ Issue Haircut Token"):
                 try:
-                    # Generate token number
-                    count_resp = supabase.table("haircut_tokens").select("id", count="exact").execute()
-                    n = (count_resp.count or 0) + 1
+                    count_df = query_df("SELECT COUNT(*) AS c FROM haircut_tokens")
+                    n = int(count_df["c"].iloc[0]) + 1
                     token_no = f"HT-{date.today().year}-{n:04d}"
-                    supabase.table("haircut_tokens").insert({
-                        "patient_id": pid,
-                        "token_number": token_no,
-                        "issued_date": str(date.today()),
-                        "issued_by": role.replace("_", " ").title(),
-                        "status": "issued",
-                        "rate": int(rate),
-                    }).execute()
+                    execute_sql("""
+                        INSERT INTO haircut_tokens (patient_id, token_number, issued_date, issued_by, status, rate)
+                        VALUES (%s, %s, %s, %s, 'issued', %s)
+                    """, (pid, token_no, str(date.today()), role.replace("_", " ").title(), int(rate)))
                     st.success(f"✅ Token {token_no} issued.")
                     st.rerun()
                 except Exception as e:
@@ -388,39 +353,39 @@ elif menu == "✂️ Haircut Tokens":
 # ---------- BARBER BILLS ----------
 elif menu == "💰 Barber Bills":
     st.subheader("Weekly Barber Bill")
-    st.caption("Barber bill is calculated from all haircut tokens issued this week and sanctioned by Ward Master.")
+    st.caption("Calculated from all haircut tokens issued this week, sanctioned by Ward Master.")
 
     today = date.today()
-    week_start = st.date_input("Week Start (Monday)", value=today - pd.Timedelta(days=today.weekday()))
-    week_end = st.date_input("Week End (Sunday)", value=week_start + pd.Timedelta(days=6))
+    default_start = today - pd.Timedelta(days=today.weekday())
+    default_end = default_start + pd.Timedelta(days=6)
 
-    # Fetch tokens in that range
+    col1, col2 = st.columns(2)
+    with col1:
+        week_start = st.date_input("Week Start (Monday)", value=default_start)
+    with col2:
+        week_end = st.date_input("Week End (Sunday)", value=default_end)
+
     tokens_in_week = load_tokens(week_start=week_start)
     if not tokens_in_week.empty:
         tokens_in_week = tokens_in_week[pd.to_datetime(tokens_in_week["issued_date"]).dt.date <= week_end]
 
     total_tokens = len(tokens_in_week)
     rate = 70
-    st.metric("Tokens Issued this Week", total_tokens)
-    st.metric("Rate per Token", f"{rate} PKR")
-    st.metric("Total Barber Bill", f"{total_tokens * rate} PKR")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Tokens Issued this Week", total_tokens)
+    c2.metric("Rate per Token", f"{rate} PKR")
+    c3.metric("Total Barber Bill", f"{total_tokens * rate} PKR")
 
     barber_name = st.text_input("Barber Name", value="Barber")
     sanctioned_by = st.text_input("Sanctioned By", value=role.replace("_", " ").title())
 
     if st.button("✅ Sanction Weekly Bill", disabled=total_tokens == 0):
         try:
-            supabase.table("barber_bills").insert({
-                "barber_name": barber_name.strip(),
-                "week_start": str(week_start),
-                "week_end": str(week_end),
-                "total_tokens": total_tokens,
-                "rate_per_token": rate,
-                "total_amount": total_tokens * rate,
-                "sanctioned_by": sanctioned_by.strip(),
-                "sanctioned_date": str(date.today()),
-            }).execute()
-            st.success(f"✅ Bill sanctioned: {total_tokens} tokens × {rate} PKR = {total_tokens * rate} PKR")
+            execute_sql("""
+                INSERT INTO barber_bills (barber_name, week_start, week_end, total_tokens, rate_per_token, total_amount, sanctioned_by, sanctioned_date)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """, (barber_name.strip(), str(week_start), str(week_end), total_tokens, rate, total_tokens * rate, sanctioned_by.strip(), str(date.today())))
+            st.success(f"✅ Bill sanctioned: {total_tokens} × {rate} = {total_tokens * rate} PKR")
             st.rerun()
         except Exception as e:
             st.error(f"Error: {e}")
@@ -432,14 +397,14 @@ elif menu == "💰 Barber Bills":
     else:
         st.dataframe(bills, use_container_width=True, hide_index=True)
 
-# ---------- WARDS & BEDS MANAGEMENT ----------
+# ---------- WARDS & BEDS ----------
 elif menu == "🛏️ Wards & Beds":
     st.subheader("Wards & Beds")
     wards_df = load_wards()
     beds_df = load_beds()
 
     if wards_df.empty:
-        st.info("No wards. Please create wards.")
+        st.info("No wards configured.")
     else:
         st.markdown("### Ward Overview")
         summary = []
@@ -466,17 +431,13 @@ elif menu == "🛏️ Wards & Beds":
             if st.form_submit_button("Add Bed"):
                 if new_bed_number.strip():
                     try:
-                        supabase.table("beds").insert({
-                            "ward_id": ward_id,
-                            "bed_number": new_bed_number.strip(),
-                            "status": "free",
-                        }).execute()
+                        execute_sql("INSERT INTO beds (ward_id, bed_number, status) VALUES (%s, %s, 'free')", (ward_id, new_bed_number.strip()))
                         st.success("Bed added.")
                         st.rerun()
                     except Exception as e:
                         st.error(f"Error: {e}")
 
-# ---------- ITEM TYPES MANAGEMENT ----------
+# ---------- ITEM TYPES ----------
 elif menu == "📦 Item Types":
     st.subheader("Item Types")
     items = load_items()
@@ -496,23 +457,19 @@ elif menu == "📦 Item Types":
         if st.form_submit_button("Add Item Type"):
             if name.strip():
                 try:
-                    supabase.table("item_types").insert({
-                        "item_name": name.strip(),
-                        "category": category.strip(),
-                        "unit": unit.strip(),
-                        "chargeable": bool(chargeable),
-                        "rate": int(rate),
-                    }).execute()
+                    execute_sql("""
+                        INSERT INTO item_types (item_name, category, unit, chargeable, rate)
+                        VALUES (%s, %s, %s, %s, %s)
+                    """, (name.strip(), category.strip(), unit.strip(), bool(chargeable), int(rate)))
                     st.success("Item type added.")
                     st.rerun()
                 except Exception as e:
                     st.error(f"Error: {e}")
 
-# ---------- ITEM ISSUES (Admin view of all) ----------
+# ---------- ITEM ISSUES (Admin) ----------
 elif menu == "📋 Item Issues":
     st.subheader("All Item Issues")
-    r = supabase.table("item_issues").select("*").order("id", desc=True).execute()
-    issues = pd.DataFrame(r.data) if r.data else pd.DataFrame()
+    issues = query_df("SELECT * FROM item_issues ORDER BY id DESC")
     if issues.empty:
         st.info("No issues yet.")
     else:
@@ -522,8 +479,5 @@ elif menu == "📋 Item Issues":
         issues["item_name"] = issues["item_type_id"].apply(lambda x: items_df[items_df["id"] == x]["item_name"].iloc[0] if not items_df[items_df["id"] == x].empty else "")
         st.dataframe(issues[["id", "patient_name", "item_name", "quantity_issued", "quantity_returned", "status", "issue_date", "return_date", "issued_by"]], use_container_width=True, hide_index=True)
 
-# ==========================================
-# FOOTER
-# ==========================================
 st.markdown("---")
-st.caption("Hospital Ward Management System | Data stored in Supabase")
+st.caption("Hospital Ward Management System | Data stored in Supabase (PostgreSQL)")
